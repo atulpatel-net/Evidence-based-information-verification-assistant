@@ -1,0 +1,24 @@
+# --- Core ML / Local Inference ---
+# Install CPU-only torch first via:
+# pip install torch --index-url https://download.pytorch.org/whl/cpu
+torch
+transformers>=4.40.0,<5.0.0
+safetensors>=0.4.0
+sentencepiece>=0.1.99
+sentence-transformers>=2.6.0
+
+# --- Input Processing ---
+trafilatura>=1.8.0
+beautifulsoup4>=4.12.0
+pillow>=10.0.0
+pytesseract>=0.3.10
+
+# --- Language & Evidence Retrieval ---
+langdetect>=1.0.9
+tavily-python>=0.3.0
+requests>=2.31.0
+
+# --- Config, UI & Testing ---
+python-dotenv>=1.0.0
+streamlit>=1.32.0
+pytest>=8.0.0
