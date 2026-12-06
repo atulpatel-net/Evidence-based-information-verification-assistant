@@ -422,6 +422,18 @@ class TestPipelineIntegration:
             api_key="test-key",
             session=mock_session,
         )
+        mock_resp.json.return_value = {
+            "results": [
+                {
+                    "prediction": "SUPPORTED",
+                    "probabilities": {"REFUTED": 0.001, "SUPPORTED": 0.998, "NEI": 0.001},
+                },
+                {
+                    "prediction": "SUPPORTED",
+                    "probabilities": {"REFUTED": 0.001, "SUPPORTED": 0.998, "NEI": 0.001},
+                },
+            ]
+        }
         result = verify_input(
             "text",
             claim,
@@ -434,7 +446,8 @@ class TestPipelineIntegration:
         assert result["status"] == "completed"
         assert result["claim_results"][0]["verdict"] == "SUPPORTED"
         assert result["claim_results"][0]["evidence_strength"] == "MODERATE"
-        assert mock_session.post.call_count == 2
+        assert mock_session.post.call_count == 1
+        assert mock_session.post.call_args.args[0].endswith("/verify_batch")
 
     def test_pipeline_prefilters_boilerplate_and_off_subject_before_minilm(self) -> None:
         claim = "Narendra Modi is the President of India."
@@ -481,3 +494,101 @@ class TestPipelineIntegration:
         encoded_passages = mock_embedder.encode.call_args_list[1].args[0]
         assert encoded_passages == ["Narendra Modi is the Prime Minister of India."]
         assert len(result["claim_results"][0]["report"]["sources"]) == 1
+
+    def test_pipeline_batches_per_claim_and_preserves_order_and_local_compat(
+        self,
+    ) -> None:
+        mock_qwen = MockQwenService(
+            responder=lambda msgs, _t: (
+                "Alpha policy started in 2025.\nBeta policy started in 2026."
+                if "Extract independently checkable factual claims" in msgs[0]["content"]
+                else "Invalid JSON"
+            )
+        )
+        mock_tavily = MagicMock()
+        mock_tavily.search.side_effect = [
+            {
+                "results": [
+                    {
+                        "title": "Alpha RBI",
+                        "url": "https://www.rbi.org.in/alpha",
+                        "content": "Alpha policy started in 2025 according to RBI.",
+                        "score": 0.95,
+                    },
+                    {
+                        "title": "Alpha PIB",
+                        "url": "https://www.pib.gov.in/alpha",
+                        "content": "PIB confirms Alpha policy started in 2025.",
+                        "score": 0.90,
+                    },
+                ]
+            },
+            {
+                "results": [
+                    {
+                        "title": "Beta PIB",
+                        "url": "https://www.pib.gov.in/beta",
+                        "content": "Official release states Beta policy started in 2026.",
+                        "score": 0.92,
+                    }
+                ]
+            },
+        ]
+
+        mock_embedder = MagicMock()
+        mock_embedder.encode.side_effect = [
+            torch.tensor([1.0, 0.0]),
+            torch.tensor([[0.95, 0.1], [0.90, 0.1]]),
+            torch.tensor([1.0, 0.0]),
+            torch.tensor([[0.93, 0.1]]),
+        ]
+
+        mock_resp_1 = MagicMock()
+        mock_resp_1.raise_for_status.return_value = None
+        mock_resp_1.json.return_value = {
+            "results": [
+                {
+                    "prediction": "SUPPORTED",
+                    "probabilities": {"REFUTED": 0.01, "SUPPORTED": 0.98, "NEI": 0.01},
+                },
+                {
+                    "prediction": "SUPPORTED",
+                    "probabilities": {"REFUTED": 0.02, "SUPPORTED": 0.96, "NEI": 0.02},
+                },
+            ]
+        }
+        mock_resp_2 = MagicMock()
+        mock_resp_2.raise_for_status.return_value = None
+        mock_resp_2.json.return_value = {
+            "results": [
+                {
+                    "prediction": "REFUTED",
+                    "probabilities": {"REFUTED": 0.94, "SUPPORTED": 0.04, "NEI": 0.02},
+                }
+            ]
+        }
+        mock_session = MagicMock()
+        mock_session.post.side_effect = [mock_resp_1, mock_resp_2]
+
+        http_verifier = HttpDebertaVerifier(
+            api_url="https://remote-deberta.example.com",
+            api_key="test-key",
+            session=mock_session,
+        )
+
+        res = verify_input(
+            "text",
+            "Alpha policy started in 2025. Beta policy started in 2026.",
+            qwen_service=mock_qwen,
+            tavily_client=mock_tavily,
+            passage_ranker=PassageRanker(model=mock_embedder),
+            deberta_verifier=http_verifier,
+        )
+
+        # Two claims -> two separate /verify_batch calls (never mixed)
+        assert mock_session.post.call_count == 2
+        assert len(mock_session.post.call_args_list[0].kwargs["json"]["items"]) == 2
+        assert len(mock_session.post.call_args_list[1].kwargs["json"]["items"]) == 1
+        assert res["claim_results"][0]["verdict"] == "SUPPORTED"
+        assert res["claim_results"][1]["verdict"] == "INSUFFICIENT EVIDENCE"
+        assert res["claim_results"][1]["verification_results"][0]["prediction"] == "REFUTED"

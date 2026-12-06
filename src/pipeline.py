@@ -214,14 +214,25 @@ def _verify_single_claim(
             detail=f"Verifying {len(selected_passages)} passage(s) with DeBERTa...",
         )
         verification_results: list[dict[str, Any]] = []
-        for item in selected_passages:
-            prediction, probabilities = deberta_verifier.verify(
-                claim, item["passage"]
-            )
-            verified_item = item.copy()
-            verified_item["prediction"] = prediction
-            verified_item["probabilities"] = probabilities
-            verification_results.append(verified_item)
+        if selected_passages:
+            verify_batch_fn = getattr(deberta_verifier, "verify_batch", None)
+            if callable(verify_batch_fn):
+                batch_pairs = [
+                    (claim, item["passage"]) for item in selected_passages
+                ]
+                predictions = verify_batch_fn(batch_pairs)
+            else:
+                predictions = [
+                    deberta_verifier.verify(claim, item["passage"])
+                    for item in selected_passages
+                ]
+            for item, (prediction, probabilities) in zip(
+                selected_passages, predictions
+            ):
+                verified_item = item.copy()
+                verified_item["prediction"] = prediction
+                verified_item["probabilities"] = probabilities
+                verification_results.append(verified_item)
         _emit_progress(
             progress_callback,
             active_stage,

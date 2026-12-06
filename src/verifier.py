@@ -9,7 +9,9 @@ Preserves:
 
 from __future__ import annotations
 
+import logging
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,8 @@ import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from src.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 LABELS: dict[int, str] = {
     0: "REFUTED",
@@ -178,8 +182,8 @@ class HttpDebertaVerifier:
         """Close the underlying HTTP session."""
         self._session.close()
 
-    def verify(self, claim: str, evidence: str) -> tuple[str, dict[str, float]]:
-        """Verify `claim` against `evidence` via the remote `/verify` endpoint."""
+    @staticmethod
+    def _validate_pair(claim: str, evidence: str) -> None:
         if not isinstance(claim, str) or not isinstance(evidence, str):
             raise TypeError("Both claim and evidence must be strings.")
         if not claim.strip():
@@ -187,40 +191,8 @@ class HttpDebertaVerifier:
         if not evidence.strip():
             raise ValueError("Evidence must not be empty.")
 
-        if not self.api_key:
-            raise ValueError(
-                "DEBERTA_API_KEY is not configured. Set it in .env when connecting to Colab."
-            )
-
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-
-        try:
-            response = self._session.post(
-                f"{self.api_url}/verify",
-                json={"claim": claim, "evidence": evidence},
-                headers=headers,
-                timeout=self.timeout,
-            )
-            response.raise_for_status()
-        except requests.Timeout as exc:
-            raise RuntimeError(
-                f"DeBERTa API request timed out after {self.timeout}s."
-            ) from exc
-        except requests.HTTPError as exc:
-            status = exc.response.status_code if exc.response is not None else "error"
-            raise RuntimeError(f"DeBERTa API returned HTTP {status}.") from exc
-        except requests.RequestException as exc:
-            raise RuntimeError(
-                "DeBERTa API request failed due to a connection error."
-            ) from exc
-
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise RuntimeError(
-                "Invalid response from DeBERTa API: response is not valid JSON."
-            ) from exc
-
+    @staticmethod
+    def _parse_prediction_item(data: Any) -> tuple[str, dict[str, float]]:
         if not isinstance(data, dict):
             raise RuntimeError(
                 "Invalid response from DeBERTa API: expected a JSON object."
@@ -248,3 +220,92 @@ class HttpDebertaVerifier:
             probabilities[label] = round(float(val), 4)
 
         return prediction, probabilities
+
+    def _post_json(self, endpoint: str, payload: dict[str, Any]) -> Any:
+        if not self.api_key:
+            raise ValueError(
+                "DEBERTA_API_KEY is not configured. Set it in .env when connecting to Colab."
+            )
+
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+
+        try:
+            response = self._session.post(
+                f"{self.api_url}{endpoint}",
+                json=payload,
+                headers=headers,
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+        except requests.Timeout as exc:
+            raise RuntimeError(
+                f"DeBERTa API request timed out after {self.timeout}s."
+            ) from exc
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else "error"
+            raise RuntimeError(f"DeBERTa API returned HTTP {status}.") from exc
+        except requests.RequestException as exc:
+            raise RuntimeError(
+                "DeBERTa API request failed due to a connection error."
+            ) from exc
+
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                "Invalid response from DeBERTa API: response is not valid JSON."
+            ) from exc
+
+    def verify(self, claim: str, evidence: str) -> tuple[str, dict[str, float]]:
+        """Verify `claim` against `evidence` via the remote `/verify` endpoint."""
+        self._validate_pair(claim, evidence)
+        data = self._post_json("/verify", {"claim": claim, "evidence": evidence})
+        return self._parse_prediction_item(data)
+
+    def verify_batch(
+        self,
+        items: Sequence[tuple[str, str] | dict[str, Any]],
+        batch_size: int = 8,
+    ) -> list[tuple[str, dict[str, float]]]:
+        """Verify multiple `(claim, evidence)` pairs via `/verify_batch` with `/verify` fallback."""
+        if not items:
+            return []
+
+        normalized_items: list[dict[str, str]] = []
+        for entry in items:
+            if isinstance(entry, dict):
+                claim = entry.get("claim")
+                evidence = entry.get("evidence")
+            elif isinstance(entry, (tuple, list)) and len(entry) == 2:
+                claim, evidence = entry
+            else:
+                raise TypeError(
+                    "Each batch item must be a (claim, evidence) pair or {'claim': ..., 'evidence': ...} dict."
+                )
+            self._validate_pair(claim, evidence)
+            normalized_items.append({"claim": claim, "evidence": evidence})
+
+        try:
+            data = self._post_json(
+                "/verify_batch",
+                {"items": normalized_items, "batch_size": batch_size},
+            )
+            if not isinstance(data, dict):
+                raise RuntimeError(
+                    "Invalid response from DeBERTa API: expected a JSON object."
+                )
+            raw_results = data.get("results")
+            if not isinstance(raw_results, list) or len(raw_results) != len(normalized_items):
+                raise RuntimeError(
+                    "Invalid response from DeBERTa API: 'results' must match input item count."
+                )
+            return [self._parse_prediction_item(item) for item in raw_results]
+        except RuntimeError as exc:
+            logger.warning(
+                "DeBERTa batch endpoint failed (%s); falling back to single verify().",
+                exc,
+            )
+            return [
+                self.verify(item["claim"], item["evidence"])
+                for item in normalized_items
+            ]

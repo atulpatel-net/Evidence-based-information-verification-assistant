@@ -318,3 +318,125 @@ class TestHttpDebertaVerifierUnit:
         )
         with pytest.raises(RuntimeError, match=expected_match):
             verifier.verify("Claim", "Evidence")
+
+    def test_verify_batch_sends_payload_and_preserves_order(self) -> None:
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.return_value = None
+        mock_resp.json.return_value = {
+            "results": [
+                {
+                    "prediction": "SUPPORTED",
+                    "probabilities": {"REFUTED": 0.01, "SUPPORTED": 0.98, "NEI": 0.01},
+                },
+                {
+                    "prediction": "REFUTED",
+                    "probabilities": {"REFUTED": 0.95, "SUPPORTED": 0.03, "NEI": 0.02},
+                },
+            ]
+        }
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.return_value = mock_resp
+
+        verifier = HttpDebertaVerifier(
+            api_url="https://example.trycloudflare.com/",
+            api_key="batch-secret",
+            timeout=30,
+            session=mock_session,
+        )
+        results = verifier.verify_batch(
+            [("Claim 1", "Evidence 1"), ("Claim 2", "Evidence 2")],
+            batch_size=8,
+        )
+
+        assert results == [
+            ("SUPPORTED", {"REFUTED": 0.01, "SUPPORTED": 0.98, "NEI": 0.01}),
+            ("REFUTED", {"REFUTED": 0.95, "SUPPORTED": 0.03, "NEI": 0.02}),
+        ]
+        mock_session.post.assert_called_once_with(
+            "https://example.trycloudflare.com/verify_batch",
+            json={
+                "items": [
+                    {"claim": "Claim 1", "evidence": "Evidence 1"},
+                    {"claim": "Claim 2", "evidence": "Evidence 2"},
+                ],
+                "batch_size": 8,
+            },
+            headers={"Authorization": "Bearer batch-secret"},
+            timeout=30,
+        )
+
+    def test_verify_batch_empty_list_skips_http(self) -> None:
+        mock_session = MagicMock(spec=requests.Session)
+        verifier = HttpDebertaVerifier(
+            api_url="https://example.trycloudflare.com",
+            api_key="batch-secret",
+            session=mock_session,
+        )
+        assert verifier.verify_batch([]) == []
+        mock_session.post.assert_not_called()
+
+    def test_verify_batch_falls_back_to_individual_verify_on_batch_failure(self) -> None:
+        bad_batch_resp = MagicMock()
+        bad_batch_resp.status_code = 404
+
+        single_resp_1 = MagicMock()
+        single_resp_1.raise_for_status.return_value = None
+        single_resp_1.json.return_value = {
+            "prediction": "SUPPORTED",
+            "probabilities": {"REFUTED": 0.02, "SUPPORTED": 0.96, "NEI": 0.02},
+        }
+        single_resp_2 = MagicMock()
+        single_resp_2.raise_for_status.return_value = None
+        single_resp_2.json.return_value = {
+            "prediction": "NEI",
+            "probabilities": {"REFUTED": 0.1, "SUPPORTED": 0.1, "NEI": 0.8},
+        }
+
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.side_effect = [
+            requests.HTTPError(response=bad_batch_resp),
+            single_resp_1,
+            single_resp_2,
+        ]
+
+        verifier = HttpDebertaVerifier(
+            api_url="https://example.trycloudflare.com",
+            api_key="batch-secret",
+            session=mock_session,
+        )
+        results = verifier.verify_batch(
+            [("Claim A", "Evidence A"), ("Claim B", "Evidence B")]
+        )
+
+        assert results == [
+            ("SUPPORTED", {"REFUTED": 0.02, "SUPPORTED": 0.96, "NEI": 0.02}),
+            ("NEI", {"REFUTED": 0.1, "SUPPORTED": 0.1, "NEI": 0.8}),
+        ]
+        assert mock_session.post.call_args_list[0].args[0].endswith("/verify_batch")
+        assert mock_session.post.call_args_list[1].args[0].endswith("/verify")
+        assert mock_session.post.call_args_list[2].args[0].endswith("/verify")
+
+    def test_verify_batch_falls_back_on_malformed_batch_response(self) -> None:
+        malformed_batch_resp = MagicMock()
+        malformed_batch_resp.raise_for_status.return_value = None
+        malformed_batch_resp.json.return_value = {"results": [{"prediction": "SUPPORTED"}]}
+
+        single_resp = MagicMock()
+        single_resp.raise_for_status.return_value = None
+        single_resp.json.return_value = {
+            "prediction": "REFUTED",
+            "probabilities": {"REFUTED": 0.9, "SUPPORTED": 0.05, "NEI": 0.05},
+        }
+
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.side_effect = [malformed_batch_resp, single_resp]
+
+        verifier = HttpDebertaVerifier(
+            api_url="https://example.trycloudflare.com",
+            api_key="batch-secret",
+            session=mock_session,
+        )
+        results = verifier.verify_batch([("Claim X", "Evidence X")])
+        assert results == [
+            ("REFUTED", {"REFUTED": 0.9, "SUPPORTED": 0.05, "NEI": 0.05})
+        ]
