@@ -11,6 +11,7 @@ from difflib import SequenceMatcher
 from typing import Any
 from urllib.parse import urlparse
 
+import torch
 from sentence_transformers import SentenceTransformer, util
 
 from src.config import get_settings
@@ -150,7 +151,12 @@ class PassageRanker:
     @property
     def model(self) -> Any:
         if self._model is None:
-            self._model = SentenceTransformer(self._model_name)
+            try:
+                self._model = SentenceTransformer(
+                    self._model_name, local_files_only=True
+                )
+            except Exception:
+                self._model = SentenceTransformer(self._model_name)
         return self._model
 
     def score(
@@ -163,9 +169,14 @@ class PassageRanker:
             return []
 
         passage_texts = [item["passage"] for item in passages]
-        claim_embedding = self.model.encode(claim, convert_to_tensor=True)
-        passage_embeddings = self.model.encode(passage_texts, convert_to_tensor=True)
-        similarities = util.cos_sim(claim_embedding, passage_embeddings)[0]
+        with torch.inference_mode():
+            claim_embedding = self.model.encode(
+                claim, convert_to_tensor=True, show_progress_bar=False
+            )
+            passage_embeddings = self.model.encode(
+                passage_texts, convert_to_tensor=True, show_progress_bar=False
+            )
+            similarities = util.cos_sim(claim_embedding, passage_embeddings)[0]
 
         scored_passages: list[dict[str, Any]] = []
         for item, similarity in zip(passages, similarities):
@@ -246,6 +257,140 @@ def enhance_relevance_scores(
     )
 
 
+_STOPWORDS: set[str] = {
+    "the", "is", "a", "an", "in", "on", "at", "to",
+    "of", "for", "and", "or", "was", "were", "has",
+    "have", "had", "that", "this", "it", "by", "as",
+    "from", "with", "be", "been", "are", "will",
+}
+
+_RELATION_TERMS: set[str] = {
+    "offer", "offered", "offers", "provid", "give",
+    "giv", "announc", "declar", "locat", "situat",
+    "win", "lose", "ban", "launch", "approv",
+    "reject", "claim", "report", "confirm",
+}
+
+_BOILERPLATE_MARKERS: tuple[str, ...] = (
+    "official resources:",
+    "find contact information",
+    "all rights reserved",
+    "privacy policy",
+    "terms of service",
+    "terms of use",
+    "cookie policy",
+    "table of contents",
+    "subscribe to",
+    "click here",
+)
+
+
+def _is_boilerplate(text: str) -> bool:
+    lowered = text.lower()
+    if any(marker in lowered for marker in _BOILERPLATE_MARKERS):
+        return True
+    if text.count(":") >= 3 and len(re.findall(r"[a-z\)][A-Z]", text)) >= 3:
+        return True
+    return False
+
+
+def _tokenize_meaningful(text: str) -> set[str]:
+    words = re.findall(r"[a-zA-Z0-9]+", text.lower())
+    return {word for word in words if word not in _STOPWORDS and len(word) > 1}
+
+
+def _extract_subject_tokens(text: str) -> set[str]:
+    connector_words = {"of", "the", "for", "and"}
+    raw_tokens = re.findall(r"[A-Za-z0-9]+", text)
+    phrases: list[list[str]] = []
+    current: list[str] = []
+
+    for tok in raw_tokens:
+        is_cap = tok[0].isupper() and len(tok) > 1
+        if is_cap:
+            current.append(tok)
+        elif current and tok.lower() in connector_words:
+            current.append(tok)
+        else:
+            while current and current[-1].lower() in connector_words:
+                current.pop()
+            if current:
+                phrases.append(current)
+                current = []
+    while current and current[-1].lower() in connector_words:
+        current.pop()
+    if current:
+        phrases.append(current)
+
+    if not phrases:
+        return set()
+
+    first_phrase = phrases[0]
+    cap_words = [w for w in first_phrase if w[0].isupper()]
+    is_acronym = (
+        len(cap_words) == 1 and cap_words[0].isupper() and len(cap_words[0]) >= 2
+    )
+    if len(cap_words) < 2 and not is_acronym:
+        return set()
+
+    subject_tokens = {w.lower() for w in cap_words if w.lower() not in _STOPWORDS}
+    if len(cap_words) >= 2:
+        initials = "".join(w[0].lower() for w in first_phrase if w[0].isupper())
+        if len(initials) >= 2:
+            subject_tokens.add(initials)
+    return subject_tokens
+
+
+def filter_candidate_passages(
+    passages: list[dict[str, Any]],
+    claim_text: str,
+    *,
+    deduplicate_exact: bool = True,
+) -> list[dict[str, Any]]:
+    """Apply deterministic boilerplate, lexical, subject, and relation filters before MiniLM encoding."""
+    claim_tokens = _tokenize_meaningful(claim_text)
+    subject_tokens = _extract_subject_tokens(claim_text)
+    claim_relations = {
+        word
+        for word in claim_tokens
+        if any(word.startswith(term) for term in _RELATION_TERMS)
+    }
+
+    filtered: list[dict[str, Any]] = []
+    seen_normalized: set[str] = set()
+
+    for item in passages:
+        passage_text = str(item.get("passage") or "")
+        if not passage_text or _is_boilerplate(passage_text):
+            continue
+
+        passage_tokens = _tokenize_meaningful(passage_text)
+        overlap = claim_tokens.intersection(passage_tokens)
+        if len(overlap) < 2:
+            continue
+
+        if subject_tokens and not subject_tokens.intersection(passage_tokens):
+            continue
+
+        if claim_relations:
+            relation_overlap = any(
+                any(word.startswith(term) for term in _RELATION_TERMS)
+                for word in overlap
+            )
+            if not relation_overlap:
+                continue
+
+        if deduplicate_exact:
+            norm_key = re.sub(r"\s+", " ", passage_text).strip().lower()
+            if norm_key in seen_normalized:
+                continue
+            seen_normalized.add(norm_key)
+
+        filtered.append(item)
+
+    return filtered
+
+
 def select_relevant_evidence(
     scored_passages: list[dict[str, Any]],
     claim_text: str,
@@ -253,129 +398,15 @@ def select_relevant_evidence(
     max_passages: int = 20,
 ) -> list[dict[str, Any]]:
     """Select relevant passages using semantic threshold + term and relation overlap (cell 202)."""
-    stopwords = {
-        "the", "is", "a", "an", "in", "on", "at", "to",
-        "of", "for", "and", "or", "was", "were", "has",
-        "have", "had", "that", "this", "it", "by", "as",
-        "from", "with", "be", "been", "are", "will",
-    }
-
-    relation_terms = {
-        "offer", "offered", "offers", "provid", "give",
-        "giv", "announc", "declar", "locat", "situat",
-        "win", "lose", "ban", "launch", "approv",
-        "reject", "claim", "report", "confirm",
-    }
-
-    boilerplate_markers = (
-        "official resources:",
-        "find contact information",
-        "all rights reserved",
-        "privacy policy",
-        "terms of service",
-        "terms of use",
-        "cookie policy",
-        "table of contents",
-        "subscribe to",
-        "click here",
-    )
-
-    def _is_boilerplate(text: str) -> bool:
-        lowered = text.lower()
-        if any(marker in lowered for marker in boilerplate_markers):
-            return True
-        # Reject concatenated HTML/directory fragments (e.g. "branch)Legislature:Speaker...")
-        if text.count(":") >= 3 and len(re.findall(r"[a-z\)][A-Z]", text)) >= 3:
-            return True
-        return False
-
-    def _extract_subject_tokens(text: str) -> set[str]:
-        # Extract the primary named subject (multi-word capitalized phrase or acronym)
-        # while avoiding over-filtering generic claims without named entities.
-        connector_words = {"of", "the", "for", "and"}
-        raw_tokens = re.findall(r"[A-Za-z0-9]+", text)
-        phrases: list[list[str]] = []
-        current: list[str] = []
-
-        for idx, tok in enumerate(raw_tokens):
-            is_cap = tok[0].isupper() and len(tok) > 1
-            if is_cap:
-                current.append(tok)
-            elif current and tok.lower() in connector_words:
-                current.append(tok)
-            else:
-                while current and current[-1].lower() in connector_words:
-                    current.pop()
-                if current:
-                    phrases.append(current)
-                    current = []
-        while current and current[-1].lower() in connector_words:
-            current.pop()
-        if current:
-            phrases.append(current)
-
-        if not phrases:
-            return set()
-
-        first_phrase = phrases[0]
-        cap_words = [w for w in first_phrase if w[0].isupper()]
-        # Only enforce subject matching when the leading entity is multi-word
-        # (e.g. "Narendra Modi", "Reserve Bank of India") or an all-caps acronym.
-        is_acronym = len(cap_words) == 1 and cap_words[0].isupper() and len(cap_words[0]) >= 2
-        if len(cap_words) < 2 and not is_acronym:
-            return set()
-
-        subject_tokens = {w.lower() for w in cap_words if w.lower() not in stopwords}
-        if len(cap_words) >= 2:
-            initials = "".join(w[0].lower() for w in first_phrase if w[0].isupper())
-            if len(initials) >= 2:
-                subject_tokens.add(initials)
-        return subject_tokens
-
-    def tokenize(text: str) -> set[str]:
-        words = re.findall(r"[a-zA-Z0-9]+", text.lower())
-        return {word for word in words if word not in stopwords and len(word) > 1}
-
-    claim_tokens = tokenize(claim_text)
-    subject_tokens = _extract_subject_tokens(claim_text)
-    claim_relations = {
-        word
-        for word in claim_tokens
-        if any(word.startswith(term) for term in relation_terms)
-    }
-
-    selected: list[dict[str, Any]] = []
-
-    for item in scored_passages:
-        if item["relevance_score"] < min_similarity:
-            continue
-
-        passage_text = item["passage"]
-        if _is_boilerplate(passage_text):
-            continue
-
-        passage_tokens = tokenize(passage_text)
-        overlap = claim_tokens.intersection(passage_tokens)
-
-        # Require at least two shared meaningful terms
-        if len(overlap) < 2:
-            continue
-
-        # Require at least one subject-entity reference when the claim names a subject
-        if subject_tokens and not subject_tokens.intersection(passage_tokens):
-            continue
-
-        # If claim contains a relation, require relation overlap
-        if claim_relations:
-            relation_overlap = any(
-                any(word.startswith(term) for term in relation_terms)
-                for word in overlap
-            )
-            if not relation_overlap:
-                continue
-
-        selected.append(item.copy())
-
+    above_threshold = [
+        item for item in scored_passages if item["relevance_score"] >= min_similarity
+    ]
+    selected = [
+        item.copy()
+        for item in filter_candidate_passages(
+            above_threshold, claim_text, deduplicate_exact=False
+        )
+    ]
     selected.sort(key=lambda x: x["relevance_score"], reverse=True)
     return selected[:max_passages]
 

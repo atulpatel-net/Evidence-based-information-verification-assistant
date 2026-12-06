@@ -152,6 +152,7 @@ class HttpDebertaVerifier:
         api_url: str | None = None,
         api_key: str | None = None,
         timeout: int = 60,
+        session: requests.Session | None = None,
     ) -> None:
         resolved_url = (
             api_url
@@ -171,6 +172,11 @@ class HttpDebertaVerifier:
         )
         self.api_key = resolved_key.strip()
         self.timeout = timeout
+        self._session = session if session is not None else requests.Session()
+
+    def close(self) -> None:
+        """Close the underlying HTTP session."""
+        self._session.close()
 
     def verify(self, claim: str, evidence: str) -> tuple[str, dict[str, float]]:
         """Verify `claim` against `evidence` via the remote `/verify` endpoint."""
@@ -189,7 +195,7 @@ class HttpDebertaVerifier:
         headers = {"Authorization": f"Bearer {self.api_key}"}
 
         try:
-            response = requests.post(
+            response = self._session.post(
                 f"{self.api_url}/verify",
                 json={"claim": claim, "evidence": evidence},
                 headers=headers,

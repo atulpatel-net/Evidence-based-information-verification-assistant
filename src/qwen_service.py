@@ -77,6 +77,7 @@ class HttpQwenService(QwenService):
         api_url: str,
         api_key: str | None = None,
         timeout: int = 60,
+        session: requests.Session | None = None,
     ) -> None:
         self.api_url = api_url.strip().rstrip("/")
         if not self.api_url:
@@ -88,6 +89,11 @@ class HttpQwenService(QwenService):
         ).strip()
         self.api_key = resolved_key
         self.timeout = timeout
+        self._session = session if session is not None else requests.Session()
+
+    def close(self) -> None:
+        """Close the underlying HTTP session."""
+        self._session.close()
 
     @property
     def is_mock(self) -> bool:
@@ -106,7 +112,7 @@ class HttpQwenService(QwenService):
         headers = {"Authorization": f"Bearer {self.api_key}"}
 
         try:
-            response = requests.post(
+            response = self._session.post(
                 f"{self.api_url}/generate",
                 json={"messages": messages, "max_new_tokens": max_new_tokens},
                 headers=headers,

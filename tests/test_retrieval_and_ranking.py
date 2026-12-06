@@ -8,14 +8,16 @@ retrieval validation.
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from src.evidence_ranker import (
+    PassageRanker,
     deduplicate_passages,
     enhance_relevance_scores,
+    filter_candidate_passages,
     filter_direct_evidence,
     filter_duplicate_evidence,
     filter_relevant_passages,
@@ -379,3 +381,77 @@ class TestSourceAssessment:
             }
         ]
         assert len(select_relevant_evidence(plain_scored, plain_claim)) == 1
+
+    def test_prefiltering_produces_identical_selected_evidence_with_fewer_encodes(
+        self,
+    ) -> None:
+        claim = "Narendra Modi is the President of India."
+        passages = [
+            {
+                "title": "Valid 1",
+                "url": "https://www.pib.gov.in/1",
+                "passage": "Prime Minister Narendra Modi leads the government of India.",
+                "source_assessment": "Higher-authority candidate",
+            },
+            {
+                "title": "Valid 1 Dup",
+                "url": "https://blog.example.com/1",
+                "passage": "Prime Minister   Narendra Modi leads the government of India.",
+                "source_assessment": "Unverified",
+            },
+            {
+                "title": "Off-subject",
+                "url": "https://example.com/2",
+                "passage": "Droupadi Murmu is the President of India.",
+                "source_assessment": "Unverified",
+            },
+            {
+                "title": "Boilerplate",
+                "url": "https://example.com/3",
+                "passage": "Official Resources: Find contact information for the President of India.",
+                "source_assessment": "Unverified",
+            },
+            {
+                "title": "Valid 2",
+                "url": "https://example.com/4",
+                "passage": "PM Modi addressed Parliament in India today.",
+                "source_assessment": "Unverified",
+            },
+        ]
+
+        candidates = filter_candidate_passages(passages, claim)
+        assert len(passages) == 5
+        assert len(candidates) == 2
+        assert candidates[0]["url"] == "https://www.pib.gov.in/1"
+
+        # Assign identical scores in both paths and verify identical final selection
+        score_map = {
+            "Prime Minister Narendra Modi leads the government of India.": 0.85,
+            "Prime Minister   Narendra Modi leads the government of India.": 0.85,
+            "Droupadi Murmu is the President of India.": 0.80,
+            "Official Resources: Find contact information for the President of India.": 0.75,
+            "PM Modi addressed Parliament in India today.": 0.78,
+        }
+        full_scored = [{**p, "relevance_score": score_map[p["passage"]]} for p in passages]
+        pre_scored = [{**p, "relevance_score": score_map[p["passage"]]} for p in candidates]
+
+        full_selected = deduplicate_passages(select_relevant_evidence(full_scored, claim))
+        pre_selected = deduplicate_passages(select_relevant_evidence(pre_scored, claim))
+        assert pre_selected == full_selected
+
+    def test_passage_ranker_uses_local_cache_first_and_hides_progress_bar(self) -> None:
+        with patch("src.evidence_ranker.SentenceTransformer") as mock_st:
+            mock_model = mock_st.return_value
+            mock_model.encode.side_effect = [
+                torch.tensor([1.0, 0.0]),
+                torch.tensor([[0.9, 0.1]]),
+            ]
+            ranker = PassageRanker()
+            scored = ranker.score("Claim", [{"passage": "Evidence passage."}])
+
+        assert len(scored) == 1
+        mock_st.assert_called_once_with(
+            "sentence-transformers/all-MiniLM-L6-v2", local_files_only=True
+        )
+        assert mock_model.encode.call_args_list[0].kwargs["show_progress_bar"] is False
+        assert mock_model.encode.call_args_list[1].kwargs["show_progress_bar"] is False

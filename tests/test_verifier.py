@@ -181,14 +181,15 @@ class TestHttpDebertaVerifierUnit:
             HttpDebertaVerifier(api_url="")
 
     def test_requires_non_empty_api_key_before_request(self) -> None:
+        mock_session = MagicMock(spec=requests.Session)
         verifier = HttpDebertaVerifier(
             api_url="https://example.trycloudflare.com",
             api_key="   ",
+            session=mock_session,
         )
-        with patch("src.verifier.requests.post") as mock_post:
-            with pytest.raises(ValueError, match="DEBERTA_API_KEY is not configured"):
-                verifier.verify("Claim", "Evidence")
-            mock_post.assert_not_called()
+        with pytest.raises(ValueError, match="DEBERTA_API_KEY is not configured"):
+            verifier.verify("Claim", "Evidence")
+        mock_session.post.assert_not_called()
 
     def test_validates_claim_and_evidence_inputs(self) -> None:
         verifier = HttpDebertaVerifier(
@@ -209,68 +210,87 @@ class TestHttpDebertaVerifierUnit:
             "prediction": "SUPPORTED",
             "probabilities": {"REFUTED": 0.0008, "SUPPORTED": 0.9992, "NEI": 0.0},
         }
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.return_value = mock_resp
 
-        with patch("src.verifier.requests.post", return_value=mock_resp) as mock_post:
-            verifier = HttpDebertaVerifier(
-                api_url="https://example.trycloudflare.com/",
-                api_key="secret-test-key",
-                timeout=30,
-            )
-            label, probs = verifier.verify("Claim text", "Evidence text")
+        verifier = HttpDebertaVerifier(
+            api_url="https://example.trycloudflare.com/",
+            api_key="secret-test-key",
+            timeout=30,
+            session=mock_session,
+        )
+        label, probs = verifier.verify("Claim text", "Evidence text")
 
         assert label == "SUPPORTED"
         assert probs == {"REFUTED": 0.0008, "SUPPORTED": 0.9992, "NEI": 0.0}
-        mock_post.assert_called_once_with(
+        mock_session.post.assert_called_once_with(
             "https://example.trycloudflare.com/verify",
             json={"claim": "Claim text", "evidence": "Evidence text"},
             headers={"Authorization": "Bearer secret-test-key"},
             timeout=30,
         )
 
+    def test_reuses_session_across_multiple_requests(self) -> None:
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.return_value = None
+        mock_resp.json.return_value = {
+            "prediction": "SUPPORTED",
+            "probabilities": {"REFUTED": 0.01, "SUPPORTED": 0.98, "NEI": 0.01},
+        }
+
+        with patch("src.verifier.requests.Session") as mock_session_cls:
+            mock_session = mock_session_cls.return_value
+            mock_session.post.return_value = mock_resp
+            verifier = HttpDebertaVerifier(
+                api_url="https://example.trycloudflare.com",
+                api_key="test-key",
+            )
+            verifier.verify("Claim 1", "Evidence 1")
+            verifier.verify("Claim 2", "Evidence 2")
+            mock_session_cls.assert_called_once()
+            assert mock_session.post.call_count == 2
+            verifier.close()
+            mock_session.close.assert_called_once()
+
     def test_handles_timeout_http_and_connection_errors_without_exposing_key(self) -> None:
+        mock_session = MagicMock(spec=requests.Session)
         verifier = HttpDebertaVerifier(
             api_url="https://example.trycloudflare.com",
             api_key="super-secret-do-not-leak",
             timeout=15,
+            session=mock_session,
         )
-        with patch(
-            "src.verifier.requests.post",
-            side_effect=requests.Timeout("timed out"),
-        ):
-            with pytest.raises(RuntimeError, match="timed out after 15s") as exc_info:
-                verifier.verify("Claim", "Evidence")
-            assert "super-secret-do-not-leak" not in str(exc_info.value)
+        mock_session.post.side_effect = requests.Timeout("timed out")
+        with pytest.raises(RuntimeError, match="timed out after 15s") as exc_info:
+            verifier.verify("Claim", "Evidence")
+        assert "super-secret-do-not-leak" not in str(exc_info.value)
 
         bad_resp = MagicMock()
         bad_resp.status_code = 502
-        with patch(
-            "src.verifier.requests.post",
-            side_effect=requests.HTTPError(response=bad_resp),
-        ):
-            with pytest.raises(RuntimeError, match="HTTP 502") as exc_info2:
-                verifier.verify("Claim", "Evidence")
-            assert "super-secret-do-not-leak" not in str(exc_info2.value)
+        mock_session.post.side_effect = requests.HTTPError(response=bad_resp)
+        with pytest.raises(RuntimeError, match="HTTP 502") as exc_info2:
+            verifier.verify("Claim", "Evidence")
+        assert "super-secret-do-not-leak" not in str(exc_info2.value)
 
-        with patch(
-            "src.verifier.requests.post",
-            side_effect=requests.ConnectionError("unreachable"),
-        ):
-            with pytest.raises(RuntimeError, match="connection error") as exc_info3:
-                verifier.verify("Claim", "Evidence")
-            assert "super-secret-do-not-leak" not in str(exc_info3.value)
+        mock_session.post.side_effect = requests.ConnectionError("unreachable")
+        with pytest.raises(RuntimeError, match="connection error") as exc_info3:
+            verifier.verify("Claim", "Evidence")
+        assert "super-secret-do-not-leak" not in str(exc_info3.value)
 
     def test_rejects_invalid_json_response(self) -> None:
         mock_resp = MagicMock()
         mock_resp.raise_for_status.return_value = None
         mock_resp.json.side_effect = ValueError("Expecting value")
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.return_value = mock_resp
 
         verifier = HttpDebertaVerifier(
             api_url="https://example.trycloudflare.com",
             api_key="test-key",
+            session=mock_session,
         )
-        with patch("src.verifier.requests.post", return_value=mock_resp):
-            with pytest.raises(RuntimeError, match="not valid JSON"):
-                verifier.verify("Claim", "Evidence")
+        with pytest.raises(RuntimeError, match="not valid JSON"):
+            verifier.verify("Claim", "Evidence")
 
     @pytest.mark.parametrize(
         ("payload", "expected_match"),
@@ -288,11 +308,13 @@ class TestHttpDebertaVerifierUnit:
         mock_resp = MagicMock()
         mock_resp.raise_for_status.return_value = None
         mock_resp.json.return_value = payload
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.return_value = mock_resp
 
         verifier = HttpDebertaVerifier(
             api_url="https://example.trycloudflare.com",
             api_key="test-key",
+            session=mock_session,
         )
-        with patch("src.verifier.requests.post", return_value=mock_resp):
-            with pytest.raises(RuntimeError, match=expected_match):
-                verifier.verify("Claim", "Evidence")
+        with pytest.raises(RuntimeError, match=expected_match):
+            verifier.verify("Claim", "Evidence")

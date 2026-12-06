@@ -26,6 +26,7 @@ from src.config import get_settings
 from src.evidence_ranker import (
     PassageRanker,
     deduplicate_passages,
+    filter_candidate_passages,
     filter_duplicate_evidence,
     select_relevant_evidence,
     split_into_passages,
@@ -181,8 +182,9 @@ def _verify_single_claim(
             enriched_evidence.append(enriched)
 
         passages = split_into_passages(enriched_evidence)
-        if passages:
-            scored_passages = passage_ranker.score(claim, passages)
+        candidate_passages = filter_candidate_passages(passages, claim)
+        if candidate_passages:
+            scored_passages = passage_ranker.score(claim, candidate_passages)
             selected_passages = select_relevant_evidence(
                 scored_passages,
                 claim,

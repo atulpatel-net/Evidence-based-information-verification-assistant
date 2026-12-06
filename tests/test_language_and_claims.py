@@ -146,64 +146,92 @@ class TestHttpQwenServiceConfig:
         mock_resp = MagicMock()
         mock_resp.json.return_value = {"text": "  Connected cleanly.  "}
         mock_resp.raise_for_status.return_value = None
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.return_value = mock_resp
 
-        with patch("src.qwen_service.requests.post", return_value=mock_resp) as mock_post:
-            svc = HttpQwenService(
-                "https://example.trycloudflare.com/",
-                api_key="secret-test-key",
-                timeout=30,
-            )
-            out = svc.generate_chat(
-                [{"role": "user", "content": "Hello"}],
-                max_new_tokens=64,
-            )
+        svc = HttpQwenService(
+            "https://example.trycloudflare.com/",
+            api_key="secret-test-key",
+            timeout=30,
+            session=mock_session,
+        )
+        out = svc.generate_chat(
+            [{"role": "user", "content": "Hello"}],
+            max_new_tokens=64,
+        )
 
         assert out == "Connected cleanly."
-        mock_post.assert_called_once_with(
+        mock_session.post.assert_called_once_with(
             "https://example.trycloudflare.com/generate",
             json={"messages": [{"role": "user", "content": "Hello"}], "max_new_tokens": 64},
             headers={"Authorization": "Bearer secret-test-key"},
             timeout=30,
         )
 
+    def test_reuses_session_across_multiple_requests(self) -> None:
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.return_value = None
+        mock_resp.json.side_effect = [{"text": "First"}, {"text": "Second"}]
+
+        with patch("src.qwen_service.requests.Session") as mock_session_cls:
+            mock_session = mock_session_cls.return_value
+            mock_session.post.return_value = mock_resp
+            svc = HttpQwenService(
+                "https://example.trycloudflare.com",
+                api_key="test-key",
+            )
+            assert svc.generate_chat([{"role": "user", "content": "1"}]) == "First"
+            assert svc.generate_chat([{"role": "user", "content": "2"}]) == "Second"
+            mock_session_cls.assert_called_once()
+            assert mock_session.post.call_count == 2
+            svc.close()
+            mock_session.close.assert_called_once()
+
     def test_handles_timeout_and_http_errors_without_exposing_key(self) -> None:
+        mock_session = MagicMock(spec=requests.Session)
         svc = HttpQwenService(
             "https://example.trycloudflare.com",
             api_key="super-secret-do-not-leak",
             timeout=10,
+            session=mock_session,
         )
-        with patch(
-            "src.qwen_service.requests.post",
-            side_effect=requests.Timeout("timed out"),
-        ):
-            with pytest.raises(RuntimeError, match="timed out after 10s") as exc_info:
-                svc.generate_chat([{"role": "user", "content": "Hi"}])
-            assert "super-secret-do-not-leak" not in str(exc_info.value)
+        mock_session.post.side_effect = requests.Timeout("timed out")
+        with pytest.raises(RuntimeError, match="timed out after 10s") as exc_info:
+            svc.generate_chat([{"role": "user", "content": "Hi"}])
+        assert "super-secret-do-not-leak" not in str(exc_info.value)
 
         bad_resp = MagicMock()
         bad_resp.status_code = 401
-        http_err = requests.HTTPError(response=bad_resp)
-        with patch("src.qwen_service.requests.post", side_effect=http_err):
-            with pytest.raises(RuntimeError, match="HTTP 401") as exc_info2:
-                svc.generate_chat([{"role": "user", "content": "Hi"}])
-            assert "super-secret-do-not-leak" not in str(exc_info2.value)
+        mock_session.post.side_effect = requests.HTTPError(response=bad_resp)
+        with pytest.raises(RuntimeError, match="HTTP 401") as exc_info2:
+            svc.generate_chat([{"role": "user", "content": "Hi"}])
+        assert "super-secret-do-not-leak" not in str(exc_info2.value)
 
     def test_requires_non_empty_api_key_before_request(self) -> None:
-        svc = HttpQwenService("https://example.trycloudflare.com", api_key="   ")
-        with patch("src.qwen_service.requests.post") as mock_post:
-            with pytest.raises(ValueError, match="QWEN_API_KEY is not configured"):
-                svc.generate_chat([{"role": "user", "content": "Hi"}])
-            mock_post.assert_not_called()
+        mock_session = MagicMock(spec=requests.Session)
+        svc = HttpQwenService(
+            "https://example.trycloudflare.com",
+            api_key="   ",
+            session=mock_session,
+        )
+        with pytest.raises(ValueError, match="QWEN_API_KEY is not configured"):
+            svc.generate_chat([{"role": "user", "content": "Hi"}])
+        mock_session.post.assert_not_called()
 
     def test_rejects_invalid_json_response(self) -> None:
         mock_resp = MagicMock()
         mock_resp.raise_for_status.return_value = None
         mock_resp.json.side_effect = ValueError("Expecting value")
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.return_value = mock_resp
 
-        svc = HttpQwenService("https://example.trycloudflare.com", api_key="test-key")
-        with patch("src.qwen_service.requests.post", return_value=mock_resp):
-            with pytest.raises(RuntimeError, match="not valid JSON"):
-                svc.generate_chat([{"role": "user", "content": "Hi"}])
+        svc = HttpQwenService(
+            "https://example.trycloudflare.com",
+            api_key="test-key",
+            session=mock_session,
+        )
+        with pytest.raises(RuntimeError, match="not valid JSON"):
+            svc.generate_chat([{"role": "user", "content": "Hi"}])
 
     @pytest.mark.parametrize(
         "payload,expected_match",
@@ -220,8 +248,13 @@ class TestHttpQwenServiceConfig:
         mock_resp = MagicMock()
         mock_resp.raise_for_status.return_value = None
         mock_resp.json.return_value = payload
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.return_value = mock_resp
 
-        svc = HttpQwenService("https://example.trycloudflare.com", api_key="test-key")
-        with patch("src.qwen_service.requests.post", return_value=mock_resp):
-            with pytest.raises(RuntimeError, match=expected_match):
-                svc.generate_chat([{"role": "user", "content": "Hi"}])
+        svc = HttpQwenService(
+            "https://example.trycloudflare.com",
+            api_key="test-key",
+            session=mock_session,
+        )
+        with pytest.raises(RuntimeError, match=expected_match):
+            svc.generate_chat([{"role": "user", "content": "Hi"}])

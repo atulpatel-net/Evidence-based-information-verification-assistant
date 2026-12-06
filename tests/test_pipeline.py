@@ -414,21 +414,70 @@ class TestPipelineIntegration:
             "probabilities": {"REFUTED": 0.001, "SUPPORTED": 0.998, "NEI": 0.001},
         }
 
+        mock_session = MagicMock()
+        mock_session.post.return_value = mock_resp
+
         http_verifier = HttpDebertaVerifier(
             api_url="https://remote-deberta.example.com",
             api_key="test-key",
+            session=mock_session,
         )
-        with patch("src.verifier.requests.post", return_value=mock_resp) as mock_post:
-            result = verify_input(
-                "text",
-                claim,
-                qwen_service=mock_qwen,
-                tavily_client=mock_tavily,
-                passage_ranker=PassageRanker(model=mock_embedder),
-                deberta_verifier=http_verifier,
-            )
+        result = verify_input(
+            "text",
+            claim,
+            qwen_service=mock_qwen,
+            tavily_client=mock_tavily,
+            passage_ranker=PassageRanker(model=mock_embedder),
+            deberta_verifier=http_verifier,
+        )
 
         assert result["status"] == "completed"
         assert result["claim_results"][0]["verdict"] == "SUPPORTED"
         assert result["claim_results"][0]["evidence_strength"] == "MODERATE"
-        assert mock_post.call_count == 2
+        assert mock_session.post.call_count == 2
+
+    def test_pipeline_prefilters_boilerplate_and_off_subject_before_minilm(self) -> None:
+        claim = "Narendra Modi is the President of India."
+        mock_qwen = MockQwenService(
+            responder=lambda msgs, _t: (
+                claim
+                if "Extract independently checkable factual claims" in msgs[0]["content"]
+                else "Invalid JSON"
+            )
+        )
+        mock_tavily = MagicMock()
+        mock_tavily.search.return_value = {
+            "results": [
+                {
+                    "title": "Official Profile",
+                    "url": "https://www.pib.gov.in/pm",
+                    "content": (
+                        "Narendra Modi is the Prime Minister of India.\n\n"
+                        "Droupadi Murmu is the President of India.\n\n"
+                        "Official Resources: Find contact information for the President of India."
+                    ),
+                    "score": 0.95,
+                }
+            ]
+        }
+
+        mock_embedder = MagicMock()
+        # Only 1 of the 3 passages survives pre-filtering
+        mock_embedder.encode.side_effect = [
+            torch.tensor([1.0, 0.0]),
+            torch.tensor([[0.92, 0.1]]),
+        ]
+
+        result = verify_input(
+            "text",
+            claim,
+            qwen_service=mock_qwen,
+            tavily_client=mock_tavily,
+            passage_ranker=PassageRanker(model=mock_embedder),
+            deberta_verifier=_build_mock_deberta([[4.5, 0.05, 0.05]]),
+        )
+
+        # Second encode call should receive only the 1 valid passage, not all 3
+        encoded_passages = mock_embedder.encode.call_args_list[1].args[0]
+        assert encoded_passages == ["Narendra Modi is the Prime Minister of India."]
+        assert len(result["claim_results"][0]["report"]["sources"]) == 1
